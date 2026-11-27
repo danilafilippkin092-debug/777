@@ -42,7 +42,12 @@ jobs:
           set -eux
           git clone https://github.com/sjpotter/udf-fs.git src
           cd src
+          git checkout --detach 3f6fe41bf37e2a7702b4c5637e216f4962f7a452
           git rev-parse HEAD
+          # The current VideoLAN release installs libudfread.pc, not udfread.pc.
+          sed -i 's/#cgo pkg-config: udfread/#cgo pkg-config: libudfread/' pkg/udf-fs/*.go
+          # Check the result of seek, rather than the old cached position.
+          sed -i 's/if fh.offset < 0 {/if offset < 0 {/' pkg/udf-fs/file.go
           go mod download
           MOD=$(go env GOMODCACHE)/bazil.org/fuse@v0.0.0-20200430160008-602fc2ff4a00
           cp -R "$MOD" "$RUNNER_TEMP/fuse-patched"
@@ -107,7 +112,9 @@ jobs:
           export GOOS=android GOARCH=arm64 CGO_ENABLED=1
           export CGO_CFLAGS="-I$UDF_PREFIX/include -I$UDF_PREFIX/include/udfread"
           export CGO_LDFLAGS="-L$UDF_PREFIX/lib"
+          export PKG_CONFIG_LIBDIR="$UDF_PREFIX/lib/pkgconfig"
           export PKG_CONFIG_PATH="$UDF_PREFIX/lib/pkgconfig"
+          pkg-config --cflags --libs libudfread
           mkdir -p "$GITHUB_WORKSPACE/out"
           go build -mod=mod -trimpath -ldflags='-linkmode external -s -w' -o "$GITHUB_WORKSPACE/out/udf-fs" ./cmd/android-udf
           cd "$GITHUB_WORKSPACE/out"
