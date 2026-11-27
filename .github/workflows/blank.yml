@@ -1,0 +1,121 @@
+name: Build UDF FUSE for Android ARM64
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-udf-arm64.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.x'
+          cache: false
+      - name: Install tools and Android NDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential autoconf automake libtool pkg-config curl bzip2
+          sdkmanager 'ndk;27.2.12479018'
+      - name: Build ARM64 libudfread
+        run: |
+          set -eux
+          TOOL="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          PREFIX="$RUNNER_TEMP/udf-arm64"
+          echo "CC=$TOOL/aarch64-linux-android29-clang" >> "$GITHUB_ENV"
+          echo "UDF_PREFIX=$PREFIX" >> "$GITHUB_ENV"
+          curl -fL --retry 3 https://download.videolan.org/pub/videolan/libudfread/libudfread-1.1.2.tar.bz2 -o udf.tar.bz2
+          tar -xjf udf.tar.bz2
+          cd libudfread-1.1.2
+          CC="$TOOL/aarch64-linux-android29-clang" AR="$TOOL/llvm-ar" RANLIB="$TOOL/llvm-ranlib" STRIP="$TOOL/llvm-strip" \
+            ./configure --host=aarch64-linux-android --prefix="$PREFIX" --enable-static --disable-shared
+          make -j2
+          make install
+          test -f "$PREFIX/lib/libudfread.a"
+      - name: Fetch upstream and adapt FUSE for root Android
+        run: |
+          set -eux
+          git clone https://github.com/sjpotter/udf-fs.git src
+          cd src
+          git rev-parse HEAD
+          go mod download
+          MOD=$(go env GOMODCACHE)/bazil.org/fuse@v0.0.0-20200430160008-602fc2ff4a00
+          cp -R "$MOD" "$RUNNER_TEMP/fuse-patched"
+          chmod -R u+w "$RUNNER_TEMP/fuse-patched"
+          go mod edit -replace="bazil.org/fuse=$RUNNER_TEMP/fuse-patched"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path(os.environ['RUNNER_TEMP']) / 'fuse-patched' / 'mount_linux.go'
+          s = p.read_text()
+          s = s.replace('func mount(dir string, conf *mountConfig)', 'func mountViaHelper(dir string, conf *mountConfig)', 1)
+          assert 'func mountViaHelper(' in s
+          s += '''
+          // Root-only Android mount: no desktop fusermount helper required.
+          func mount(dir string, conf *mountConfig) (*os.File, error) {
+              entries, err := os.ReadDir(dir)
+              if err != nil { return nil, err }
+              if len(entries) != 0 { return nil, fmt.Errorf("mountpoint is not empty") }
+              fd, err := os.OpenFile("/dev/fuse", os.O_RDWR, 0)
+              if err != nil { return nil, err }
+              opts := fmt.Sprintf("fd=%d,rootmode=40555,user_id=%d,group_id=%d,allow_other", fd.Fd(), os.Getuid(), os.Getgid())
+              flags := uintptr(syscall.MS_RDONLY | syscall.MS_NOSUID | syscall.MS_NODEV)
+              if err := syscall.Mount("udf-fs", dir, "fuse", flags, opts); err != nil {
+                  fd.Close()
+                  return nil, fmt.Errorf("mount fuse: %w", err)
+              }
+              return fd, nil
+          }
+          '''
+          p.write_text(s)
+          PY
+          # Use a foreground entry point instead of the upstream desktop daemon.
+          mkdir -p cmd/android-udf
+          cat > cmd/android-udf/main.go <<'GO'
+          package main
+          import (
+              "fmt"
+              "log"
+              "os"
+              "bazil.org/fuse"
+              "bazil.org/fuse/fs"
+              udf "github.com/sjpotter/udf-fs/pkg/udf-fs"
+          )
+          func main() {
+              if len(os.Args) != 3 {
+                  fmt.Fprintln(os.Stderr, "Usage: udf-fs IMAGE MOUNTPOINT")
+                  os.Exit(2)
+              }
+              volume, err := udf.NewFS(os.Args[1])
+              if err != nil { log.Fatal(err) }
+              defer volume.Release()
+              c, err := fuse.Mount(os.Args[2], fuse.AllowOther(), fuse.ReadOnly())
+              if err != nil { log.Fatal(err) }
+              defer c.Close()
+              if err = fs.Serve(c, volume); err != nil { log.Print(err); os.Exit(1) }
+          }
+          GO
+      - name: Build Android executable
+        run: |
+          set -eux
+          cd src
+          export GOOS=android GOARCH=arm64 CGO_ENABLED=1
+          export CGO_CFLAGS="-I$UDF_PREFIX/include -I$UDF_PREFIX/include/udfread"
+          export CGO_LDFLAGS="-L$UDF_PREFIX/lib"
+          export PKG_CONFIG_PATH="$UDF_PREFIX/lib/pkgconfig"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          go build -mod=mod -trimpath -ldflags='-linkmode external -s -w' -o "$GITHUB_WORKSPACE/out/udf-fs" ./cmd/android-udf
+          cd "$GITHUB_WORKSPACE/out"
+          file udf-fs
+          readelf -h udf-fs
+          readelf -l udf-fs | grep 'interpreter'
+          readelf -d udf-fs
+          if readelf -d udf-fs | grep -q 'libudfread.so'; then exit 1; fi
+          sha256sum udf-fs > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: udf-fs-android-arm64
+          path: out/
+          if-no-files-found: error
